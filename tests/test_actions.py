@@ -29,6 +29,7 @@ from gamemode.actions import (
     action_status,
     action_wrapper,
 )
+from gamemode.feature import FeatureResult
 from gamemode.runner import Runner
 from gamemode.state import StateManager
 
@@ -422,6 +423,25 @@ class TestCleanupClosure:
         cleanup()
         assert state.is_active
 
+    def test_cleanup_runs_restore_exactly_once(self, tmp_path, logger):
+        """The restore hook fires inside the same once-guard as features_disable."""
+        cfg = _cfg(runtime_dir=str(tmp_path))
+        state = _state(cfg)
+        state.init()
+        ff = FakeFeature("test")
+        features = [("test", ff)]
+        fake_vrr = _FakeVRR()
+        cleanup = gamemode_actions._build_cleanup_closure(
+            features,
+            logger,
+            state,
+            restore=lambda: fake_vrr.restore({"DP-1": "on"}),
+        )
+        cleanup()
+        cleanup()
+        assert ff.disable_calls == [True]
+        assert fake_vrr.calls == [("restore", {"DP-1": "on"})]
+
 
 class TestWrapperShellFunctionFallback:
     """A command missing from PATH falls back to $SHELL (see .pi/PLAN.md).
@@ -517,3 +537,80 @@ class TestWrapperAudioEnv:
         assert env_kwarg is not None
         assert env_kwarg["PULSE_LATENCY_MSEC"] == "120"
         assert "PULSE_LATENCY_MSEC" not in os.environ
+
+
+class _FakeVRR:
+    """VRR stand-in at the actions seam: records the override/restore calls.
+
+    VRR's own niri/jq behaviour is covered in tests/test_features.py; here the
+    actions layer only needs to know it was handed the prior values back.
+    """
+
+    def __init__(self, *_args) -> None:
+        self.calls: list = []
+
+    def session_override(self):
+        self.calls.append("session_override")
+        return FeatureResult(changed=True, detail="vrr off"), {"DP-1": "on"}
+
+    def restore(self, prior):
+        self.calls.append(("restore", prior))
+        return FeatureResult(changed=True, detail="restored")
+
+
+class TestWrapperOverridesHeldSession:
+    """gamemode on holds the session: wrapper mode still wraps and overrides VRR."""
+
+    def _run(self, tmp_path, logger, command, popen, **cfg_overrides):
+        """Run action_wrapper against an active session with Popen mocked."""
+        popen_caller = MagicMock(return_value=popen)
+        cfg = _cfg(runtime_dir=str(tmp_path), **cfg_overrides)
+        state = _state(cfg)
+        state.init()
+        state.mark_active()
+        fake_vrr = _FakeVRR()
+        with (
+            mock_collect_features([]),
+            patch.object(Runner, "resolve", return_value="/bin/true"),
+            patch("subprocess.Popen", popen_caller),
+            patch("gamemode.actions.VRR", return_value=fake_vrr),
+        ):
+            retcode = action_wrapper(cfg, Runner(logger), logger, command)
+        assert retcode == 0
+        return popen_caller, fake_vrr, state
+
+    def _popen_mock(self):
+        popen = MagicMock()
+        popen.wait.return_value = 0
+        return popen
+
+    def test_systemd_run_prefix_applies_over_active_session(self, tmp_path, logger):
+        """The held session must not swallow the systemd-run scope any more."""
+        popen = self._popen_mock()
+        caller, _, _ = self._run(
+            tmp_path, logger, ["/bin/true"], popen, enable_systemd_run=True
+        )
+        assert caller.call_args.args[0] == [
+            "systemd-run",
+            "--user",
+            "--scope",
+            "--slice=app.slice",
+            "--property=CPUWeight=500",
+            "--property=IOWeight=500",
+            "--",
+            "/bin/true",
+        ]
+
+    def test_vrr_override_runs_and_prior_is_restored(self, tmp_path, logger):
+        """ENABLE_VRR=false over an active session: override now, restore on exit."""
+        popen = self._popen_mock()
+        _, fake_vrr, _ = self._run(
+            tmp_path, logger, ["/bin/true"], popen, enable_vrr=False
+        )
+        assert fake_vrr.calls == ["session_override", ("restore", {"DP-1": "on"})]
+
+    def test_session_file_left_untouched(self, tmp_path, logger):
+        """The on session keeps its mode; the wrapper never claims ownership."""
+        popen = self._popen_mock()
+        _, _, state = self._run(tmp_path, logger, ["/bin/true"], popen)
+        assert state.mode == "active"

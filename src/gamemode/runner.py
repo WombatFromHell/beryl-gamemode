@@ -75,17 +75,11 @@ class Runner:
 
 
 class CheckedCommandRunner:
-    def __init__(
-        self,
-        runner: Runner,
-        cmd: str,
-        feature: str = "",
-        log: logging.Logger | None = None,
-    ) -> None:
+    def __init__(self, runner: Runner, cmd: str, feature: str = "") -> None:
         self._runner = runner
         self._cmd = cmd
         self._feature = feature
-        self._log = log or runner._log
+        self._log = runner._log
         self._available = runner.require(cmd, feature)
 
     @property

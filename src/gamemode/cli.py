@@ -30,7 +30,10 @@ MODES:
   off             Deactivate gaming mode, restore desktop defaults (always force cleanup)
   status          Show current state and diagnostics
   -- <command>    Wrapper mode: enable features, run <command>, auto-cleanup on exit
-                  Applies WRAPPER_FEATURES only. Skips features if 'on' was already run.
+                  Applies WRAPPER_FEATURES only. If 'on' already holds the session,
+                  command wrappers still apply and VRR is re-asserted for this child
+                  per ENABLE_VRR (false runs the child with VRR off); the session's
+                  prior VRR values are restored when the child exits.
                   <command> may also be given without -- (bare command is wrapper mode).
                   If <command> isn't an executable (e.g. a shell function), it runs
                   via $SHELL: fish works as-is; bash needs it in ~/.bashrc, zsh in
@@ -67,6 +70,9 @@ ENVIRONMENT:
     VRR_OUTPUTS         Comma-delimited candidate outputs; when set, only these
                         connected AND enabled outputs get VRR. When unset, VRR is
                         auto-enabled on ALL connected, enabled, VRR-capable outputs.
+    ENABLE_VRR          In wrapper mode this is the desired state, not a switch:
+                        ENABLE_VRR=false runs that child with VRR off, and the value
+                        'on' had left is restored when the child exits.
 
   SCX Scheduler:
     SCX_SCHEDULER       Scheduler name (default: lavd)

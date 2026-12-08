@@ -14,20 +14,26 @@ def _session_contains(config: Config, substring: str) -> bool:
     return substring in (session + current).lower()
 
 
-def compositor_is_niri(config: Config) -> bool:
-    if _session_contains(config, "niri"):
-        return True
+def _process_running(name: str) -> bool:
     if shutil.which("pgrep") is None:
         return False
     return (
         subprocess.run(
-            ["pgrep", "-x", "niri"],
+            ["pgrep", "-x", name],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
         ).returncode
         == 0
     )
+
+
+def compositor_is_niri(config: Config) -> bool:
+    return _session_contains(config, "niri") or _process_running("niri")
+
+
+def compositor_is_umbriel(config: Config) -> bool:
+    return _session_contains(config, "umbriel") or _process_running("umbriel")
 
 
 def session_is_kde(config: Config) -> bool:

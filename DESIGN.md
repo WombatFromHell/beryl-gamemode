@@ -128,9 +128,9 @@ The zipapp build synthesizes `__main__.py` (`from entry import main`) in the bui
 
 ### Actions
 
-| Module       | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `actions.py` | `action_on` / `action_off` / `action_status` / `action_wrapper`. `_negotiate_command` (shell-function fallback via `shell_fallback`), `_watch_parent` (`prctl PR_SET_PDEATHSIG`), `_signal_guard` (SIGTERM/SIGINT/SIGHUP), `_run_child` (sole child spawn, via `Runner.spawn`), `_build_cleanup_closure`. In wrapper mode with `enable_audio`, `PULSE_LATENCY_MSEC` is routed to the child through the same `extra_env` channel as the shell fallback. |
+| Module       | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `actions.py` | `action_on` / `action_off` / `action_status` / `action_wrapper`. `_negotiate_command` (shell-function fallback via `shell_fallback`), `_watch_parent` (`prctl PR_SET_PDEATHSIG`), `_signal_guard` (SIGTERM/SIGINT/SIGHUP), `_run_child` (sole child spawn, via `Runner.spawn`), `_build_cleanup_closure` (optional `restore` hook), `_apply_wrappers` (prepends `WRAPPER_FACTORIES` in both wrapper branches). When a prior session is active, `action_wrapper` overrides VRR through `VRR.session_override` and restores the prior values on cleanup instead of passing the command through bare. In wrapper mode with `enable_audio`, `PULSE_LATENCY_MSEC` is routed to the child through the same `extra_env` channel as the shell fallback. |
 
 ### Configuration
 
@@ -152,15 +152,15 @@ The zipapp build synthesizes `__main__.py` (`from entry import main`) in the bui
 
 ### Compositor Detection
 
-| Module          | Purpose                                                                                                                                                                                                                                 |
-| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `compositor.py` | Detects **niri** via `XDG_SESSION_DESKTOP`/`XDG_CURRENT_DESKTOP` or a one-shot `pgrep -x niri` probe (documented exec exception — diagnostic, not feature logic). Checks for **KDE** via env vars. Resolves target display output name. |
+| Module          | Purpose                                                                                                                                                                                                                                                   |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `compositor.py` | Detects **niri** and **umbriel** via `XDG_SESSION_DESKTOP`/`XDG_CURRENT_DESKTOP` or a one-shot `pgrep -x <name>` probe (documented exec exception — diagnostic, not feature logic). Checks for **KDE** via env vars. Resolves target display output name. |
 
 ### Dependency Validation
 
-| Module            | Purpose                                                                                                                                                                 |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `dependencies.py` | `validate_deps()` — checks the `(command, config-flag)` pairs declared in `registry.FEATURES` only when their feature flag is enabled. No hardcoded command→flag table. |
+| Module            | Purpose                                                                                                                                                                                                                                                                                                                                   |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dependencies.py` | `validate_deps()` — checks the `(command, config-flag)` pairs declared in `registry.FEATURES` only when their feature flag is enabled **and** the spec's optional `runs_on(config)` predicate holds (vrr's niri/jq deps apply only under a niri session, so clean umbriel hosts and headless runs pass). No hardcoded command→flag table. |
 
 ### Feature Protocol
 
@@ -170,15 +170,15 @@ The zipapp build synthesizes `__main__.py` (`from entry import main`) in the bui
 
 ### Feature Implementations (Package)
 
-| Module                       | Purpose                                                                                                                                                                                                                                                                                                                        |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `features/vrr.py`            | **VRR** — niri VRR toggle via `niri msg`; queries display capability via `jq`, toggles via `niri msg` IPC                                                                                                                                                                                                                      |
-| `features/power_profile.py`  | **PowerProfile** — switches tuned profile via `tuned-adm`; reads current profile via `tuned-adm active`, sets profile via `tuned-adm profile`                                                                                                                                                                                  |
-| `features/scx_scheduler.py`  | **SCXScheduler** — starts/stops SCX scheduler via `scxctl`; reads status via `scxctl status`, applies scheduler via `scxctl set-scheduler`                                                                                                                                                                                     |
-| `features/audio_priority.py` | **AudioPriority** — writes the `audio.env` file (`export PULSE_LATENCY_MSEC=...`); the env file is the contract, `os.environ` is never mutated. The wrapper child receives the override through the Popen env channel in `actions.py`.                                                                                         |
-| `features/screen_inhibit.py` | **ScreenInhibit** — prevents screen lock via DMS (niri) or DBus (screensaver). Starts/stops the KB&M idle monitor thread and emits the `warn_idle_partial_pair` warning (also called from `cli.py` before `on`/`wrapper`).                                                                                                     |
-| `features/idle_monitor.py`   | **`_IdleMonitorThread`** — evdev-based KB&M idle monitor: polls `/dev/input/event*` via `select()`, fires `IDLE_CMD`/`ACTIVE_CMD` on idle/active transitions, timeout from DMS settings. Device classification delegated to `input_classifier`.                                                                                |
-| `features/wrappers.py`       | **Wrapper factories**: `steam_wrapper_factory` (prepends Steam env script), `inhibit_wrapper_factory` (adds `systemd-inhibit --what=idle:sleep`; gated by `ENABLE_SLEEP_INHIBIT`), `systemd_run_wrapper_factory` (prepends `systemd-run`). `WRAPPER_FACTORIES` dict — `action_wrapper` applies the enabled factories in order. |
+| Module                       | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `features/vrr.py`            | **VRR** — per-output VRR with two backends: **niri** (capability + state via `jq`, toggle via `niri msg` IPC) and **umbriel** (runtime policy overrides via `umbriel config set/get/unset output.<name>.vrr`; policies `disabled\|always\|fullscreen\|fullscreen_any`, values must be quoted TOML, no capability query exists so every enabled output is targeted). `session_override` re-asserts this invocation's `ENABLE_VRR` over a held session and returns the prior per-output values; `restore` writes them back on cleanup (umbriel: `unset` when no override existed before). |
+| `features/power_profile.py`  | **PowerProfile** — switches tuned profile via `tuned-adm`; reads current profile via `tuned-adm active`, sets profile via `tuned-adm profile`                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `features/scx_scheduler.py`  | **SCXScheduler** — starts/stops SCX scheduler via `scxctl`; reads status via `scxctl status`, applies scheduler via `scxctl set-scheduler`                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `features/audio_priority.py` | **AudioPriority** — writes the `audio.env` file (`export PULSE_LATENCY_MSEC=...`); the env file is the contract, `os.environ` is never mutated. The wrapper child receives the override through the Popen env channel in `actions.py`.                                                                                                                                                                                                                                                                                                                                                  |
+| `features/screen_inhibit.py` | **ScreenInhibit** — prevents screen lock via DMS (niri), Noctalia caffeine `noctalia msg caffeine-enable/disable` (umbriel), or DBus (screensaver fallback). Starts/stops the KB&M idle monitor thread and emits the `warn_idle_partial_pair` warning (also called from `cli.py` before `on`/`wrapper`).                                                                                                                                                                                                                                                                                |
+| `features/idle_monitor.py`   | **`_IdleMonitorThread`** — evdev-based KB&M idle monitor: polls `/dev/input/event*` via `select()`, fires `IDLE_CMD`/`ACTIVE_CMD` on idle/active transitions, timeout from DMS settings. Device classification delegated to `input_classifier`.                                                                                                                                                                                                                                                                                                                                         |
+| `features/wrappers.py`       | **Wrapper factories**: `steam_wrapper_factory` (prepends Steam env script), `inhibit_wrapper_factory` (adds `systemd-inhibit --what=idle:sleep`; gated by `ENABLE_SLEEP_INHIBIT`), `systemd_run_wrapper_factory` (prepends `systemd-run`). `WRAPPER_FACTORIES` dict — `action_wrapper` applies the enabled factories in order.                                                                                                                                                                                                                                                          |
 
 ### Input Classification
 
@@ -255,10 +255,10 @@ graph TD
     A --> C[_negotiate_command<br/>shell_fallback for shell functions]
     A --> D[_watch_parent<br/>prctl PR_SET_PDEATHSIG]
     A --> E{"state.locked"}
-    E -->|lock held| F[passthrough — another wrapper active]
+    E -->|lock held by live wrapper| F[passthrough — bare command, VRR untouched]
     E -->|stale pid| G[clear stale state]
-    E -->|acquired| H{already active?}
-    H -->|yes| I[passthrough — wrappers disabled]
+    E -->|acquired| H{session already active?}
+    H -->|yes| I["VRR.session_override<br/>prior values held in memory"]
     H -->|no| J["state.mark_wrapper"]
     J --> K[collect_features<br/>via registry.FEATURES]
     K --> L[features_enable]
@@ -266,14 +266,18 @@ graph TD
     I --> N[apply WRAPPER_FACTORIES<br/>steam, inhibit, systemd_run]
     M --> N
     F --> O[_run_child via Runner.spawn]
-    I --> O
     N --> O
     O --> P["_signal_guard<br/>SIGTERM/SIGINT/SIGHUP"]
     P --> Q["child.wait"]
     Q --> R[cleanup closure]
     R --> S[features_disable]
-    S --> T["state.clear if preserve_state=False"]
+    S --> U["VRR.restore(prior)<br/>when overriding"]
+    U --> T["state.clear if preserve_state=False"]
 ```
+
+**Umbriel VRR facts (host-verified 2026-07).** Session env carries `XDG_SESSION_DESKTOP=umbriel` (the compositor process itself runs under plasmalogin with `KDE:Umbriel`, which gamemode never sees). `umbriel outputs` is text-only — no JSON, no VRR capability field. `config get output.X.vrr` prints the bare policy word and exits 1 (`unknown config key`) when no section/override exists; effective default is `disabled`. Runtime overrides last until the compositor exits.
+
+**Restore coverage & kill semantics.** `_signal_guard` traps SIGTERM/SIGINT/SIGHUP and `_watch_parent` converts parent death into SIGTERM via `PR_SET_PDEATHSIG`, so every realistically reachable kill flows through the cleanup closure (feature disable + `VRR.restore`). SIGKILL and power loss are untrappable: niri toggles leak until something re-applies them, while umbriel runtime overrides die with the compositor — a smaller leak window. The state file already persists pid/cmd; replaying a persisted VRR prior on stale-state detection is a documented follow-up, not implemented.
 
 ### Status Mode
 
@@ -311,11 +315,13 @@ graph TD
         tuned["tuned-adm"]
         scxctl["scxctl"]
         dms["dms ipc"]
+        noctalia["noctalia msg caffeine"]
         dbus["dbus-send"]
     end
 
     subgraph env["Environment / State"]
         niri_detect["compositor_is_niri()"]
+        umbriel_detect["compositor_is_umbriel()"]
         pulse["PULSE_LATENCY_MSEC"]
         audio_file["audio_env_file"]
     end
@@ -336,29 +342,31 @@ graph TD
     inhibit -->|niri only| dms
     inhibit -->|fallback always| dbus
     inhibit -.->|DMS path requires niri| niri_detect
+    inhibit -->|umbriel only| noctalia
+    inhibit -.->|caffeine path requires umbriel| umbriel_detect
 ```
 
 ### Feature Execution Rules
 
-| Feature       | Gate             | Compositor requirement | External deps (registry)                      | Fallback behavior                                                                                  |
-| ------------- | ---------------- | ---------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| VRR           | `enable_vrr`     | niri only              | `niri`, `jq`                                  | Skip if not niri or not capable                                                                    |
-| PowerProfile  | `enable_tuned`   | None                   | `tuned-adm`                                   | Noop if already on correct profile                                                                 |
-| SCXScheduler  | `enable_scx`     | None                   | `scxctl`                                      | Noop if already loaded                                                                             |
-| AudioPriority | `enable_audio`   | None                   | none (env file only)                          | Always succeeds; wrapper child gets the latency var via Popen env channel                          |
-| ScreenInhibit | `enable_inhibit` | niri for DMS path      | `dms`, `dbus-send`, `systemd-inhibit` (sleep) | Falls back to ScreenSaver if DMS fails; optional evdev idle monitor gated by `enable_idle_monitor` |
+| Feature       | Gate             | Compositor requirement | External deps (registry)                                              | Fallback behavior                                                                                                                          |
+| ------------- | ---------------- | ---------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| VRR           | `enable_vrr`     | niri or umbriel        | `niri`, `jq` — enforced only under niri via the spec's `runs_on` gate | Skip if no supported compositor or output not capable; wrapper mode re-asserts `ENABLE_VRR` over a held session and restores prior on exit |
+| PowerProfile  | `enable_tuned`   | None                   | `tuned-adm`                                                           | Noop if already on correct profile                                                                                                         |
+| SCXScheduler  | `enable_scx`     | None                   | `scxctl`                                                              | Noop if already loaded                                                                                                                     |
+| AudioPriority | `enable_audio`   | None                   | none (env file only)                                                  | Always succeeds; wrapper child gets the latency var via Popen env channel                                                                  |
+| ScreenInhibit | `enable_inhibit` | niri for DMS path      | `dms`, `dbus-send`, `systemd-inhibit` (sleep)                         | Falls back to ScreenSaver if DMS fails; optional evdev idle monitor gated by `enable_idle_monitor`                                         |
 
 ## Features
 
-| Feature       | Toggle | Wrapper | Description                                                                                                            |
-| ------------- | ------ | ------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `vrr`         | ✓      |         | Toggles VRR on a specific display output via niri IPC                                                                  |
-| `scx`         | ✓      |         | Starts/stops the SCX scheduler (default: `lavd` in `gaming` mode)                                                      |
-| `tuned`       | ✓      |         | Switches system power profile via tuned daemon                                                                         |
-| `audio`       | ✓      |         | Writes `PULSE_LATENCY_MSEC` env file; wrapper child receives the var via Popen env channel                             |
-| `inhibit`     | ✓      | ✓       | Prevents screen blanking/lock via DMS (niri) or DBus; wrapper adds `systemd-inhibit` (gated by `ENABLE_SLEEP_INHIBIT`) |
-| `steam`       |        | ✓       | Pre-pends Steam environment script to command                                                                          |
-| `systemd_run` |        | ✓       | Wraps command with `systemd-run` for resource control (CPU/IO weight)                                                  |
+| Feature       | Toggle | Wrapper | Description                                                                                                                                    |
+| ------------- | ------ | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vrr`         | ✓      |         | Toggles VRR on a specific display output via niri IPC; in wrapper mode `ENABLE_VRR` is the desired state over a held session, restored on exit |
+| `scx`         | ✓      |         | Starts/stops the SCX scheduler (default: `lavd` in `gaming` mode)                                                                              |
+| `tuned`       | ✓      |         | Switches system power profile via tuned daemon                                                                                                 |
+| `audio`       | ✓      |         | Writes `PULSE_LATENCY_MSEC` env file; wrapper child receives the var via Popen env channel                                                     |
+| `inhibit`     | ✓      | ✓       | Prevents screen blanking/lock via DMS (niri) or DBus; wrapper adds `systemd-inhibit` (gated by `ENABLE_SLEEP_INHIBIT`)                         |
+| `steam`       |        | ✓       | Pre-pends Steam environment script to command                                                                                                  |
+| `systemd_run` |        | ✓       | Wraps command with `systemd-run` for resource control (CPU/IO weight)                                                                          |
 
 ## External Dependencies (Standard Library Only)
 

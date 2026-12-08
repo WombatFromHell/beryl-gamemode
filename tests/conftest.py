@@ -378,6 +378,17 @@ def niri_session(monkeypatch):
 
 
 @pytest.fixture()
+def umbriel_session(monkeypatch):
+    """Fake an Umbriel compositor session (Noctalia shell) in screen_inhibit."""
+    monkeypatch.setattr(
+        "gamemode.features.screen_inhibit.compositor_is_niri", lambda cfg: False
+    )
+    monkeypatch.setattr(
+        "gamemode.features.screen_inhibit.compositor_is_umbriel", lambda cfg: True
+    )
+
+
+@pytest.fixture()
 def fake_runner(logger):
     """A FakeRunner with canned responses."""
     return FakeRunner(logger)

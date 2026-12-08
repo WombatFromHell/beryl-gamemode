@@ -14,9 +14,15 @@ from contextlib import contextmanager
 from subprocess import Popen
 from typing import Any
 
-from gamemode.compositor import compositor_is_niri, output_resolve, session_is_kde
+from gamemode.compositor import (
+    compositor_is_niri,
+    compositor_is_umbriel,
+    output_resolve,
+    session_is_kde,
+)
 from gamemode.config import Config
-from gamemode.feature import _BaseFeature
+from gamemode.feature import _BaseFeature, log_feature_result
+from gamemode.features.vrr import VRR
 from gamemode.features.wrappers import WRAPPER_FACTORIES
 from gamemode.orchestration import collect_features, features_disable, features_enable
 from gamemode.runner import Runner
@@ -106,6 +112,7 @@ def _build_status_lines(config: Config, state: StateManager) -> list[str]:
     cmd = state.cmd()
     niri = compositor_is_niri(config)
     kde = session_is_kde(config)
+    umbriel = compositor_is_umbriel(config)
     session = config.xdg_session_desktop or "(unset)"
     current_desktop = config.xdg_current_desktop or "(unset)"
     output = output_resolve(config)
@@ -122,7 +129,7 @@ def _build_status_lines(config: Config, state: StateManager) -> list[str]:
         "",
         f"Command:          {' '.join(cmd) if cmd else '(toggle mode)'}",
         "",
-        f"Compositor:       {'niri' if niri else 'kde' if kde else 'unknown'}",
+        f"Compositor:       {'niri' if niri else 'umbriel' if umbriel else 'kde' if kde else 'unknown'}",
         f"  XDG_SESSION_DESKTOP:    {session}",
         f"  XDG_CURRENT_DESKTOP:    {current_desktop}",
         f"Target output:    {output}",
@@ -138,12 +145,28 @@ def action_status(config: Config) -> int:
     return 0
 
 
+def _apply_wrappers(
+    argv: list[str], config: Config, runner: Runner, log: logging.Logger
+) -> list[str]:
+    """Prepend the enabled command wrappers (steam, inhibit, systemd-run) to *argv*."""
+    exec_cmd = list(argv)
+    for name, factory in WRAPPER_FACTORIES.items():
+        if name not in config.wrapper_features:
+            continue
+        wrapper = factory(config, runner, log)
+        if wrapper is None:
+            continue
+        exec_cmd = wrapper(exec_cmd)
+    return exec_cmd
+
+
 def _build_cleanup_closure(
     features: collections.abc.Sequence[tuple[str, _BaseFeature]],
     log: logging.Logger,
     state: StateManager,
     *,
     preserve_state: bool = False,
+    restore: collections.abc.Callable[[], object] | None = None,
 ):
     _done = False
 
@@ -154,6 +177,8 @@ def _build_cleanup_closure(
         _done = True
         try:
             features_disable(features, log)
+            if restore is not None:
+                restore()
             if not preserve_state:
                 state.clear()
         except Exception:
@@ -263,43 +288,58 @@ def action_wrapper(
                     "Prior gamemode session holds the lock — wrappers disabled, passing through command"
                 )
                 cleanup = _build_cleanup_closure([], log, state, preserve_state=True)
-                return _run_child(
-                    argv, runner, log, cleanup, child_proc, pending, extra_env
-                )
+                exec_cmd = argv
+            else:
+                # Stale wrapper state (pid dead) should not block a new wrapper.
+                if (
+                    state.is_wrapper
+                    and state.pid() is not None
+                    and not state.pid_alive()
+                ):
+                    log.info(
+                        "Stale wrapper state detected (pid %s not alive), clearing",
+                        state.pid(),
+                    )
+                    state.clear()
 
-            # Stale wrapper state (pid dead) should not block a new wrapper.
-            if state.is_wrapper and state.pid() is not None and not state.pid_alive():
-                log.info(
-                    "Stale wrapper state detected (pid %s not alive), clearing",
-                    state.pid(),
-                )
-                state.clear()
+                if state.is_active or state.is_wrapper:
+                    log.info(
+                        "Prior gamemode session active (%s) — VRR re-asserted for this child, "
+                        "session ownership left with it",
+                        state.mode,
+                    )
+                    vrr = VRR(config, runner, log)
+                    override_result, prior_vrr = vrr.session_override()
+                    log_feature_result("vrr", override_result, log)
+                    cleanup = _build_cleanup_closure(
+                        [],
+                        log,
+                        state,
+                        preserve_state=True,
+                        restore=lambda: log_feature_result(
+                            "vrr", vrr.restore(prior_vrr), log
+                        ),
+                    )
+                else:
+                    state.mark_wrapper(command)
+                    features = collect_features(config, runner, log)
+                    features_enable(features, log)
+                    if config.enable_audio:
+                        extra_env = {
+                            **extra_env,
+                            "PULSE_LATENCY_MSEC": config.audio_latency,
+                        }
+                    cleanup = _build_cleanup_closure(features, log, state)
 
-            already_active = state.is_active or state.is_wrapper
-            if already_active:
-                log.warning(
-                    "Prior gamemode session active (%s) — wrappers disabled, passing through command",
-                    state.mode,
-                )
-                cleanup = _build_cleanup_closure([], log, state, preserve_state=True)
-                return _run_child(
-                    argv, runner, log, cleanup, child_proc, pending, extra_env
-                )
+                exec_cmd = _apply_wrappers(argv, config, runner, log)
 
-            state.mark_wrapper(command)
-            features = collect_features(config, runner, log)
-            features_enable(features, log)
-            if config.enable_audio:
-                extra_env = {**extra_env, "PULSE_LATENCY_MSEC": config.audio_latency}
-
-            cleanup = _build_cleanup_closure(features, log, state, preserve_state=False)
-
-            exec_cmd = list(argv)
-            for name, factory in WRAPPER_FACTORIES.items():
-                if name in config.wrapper_features:
-                    wrapper = factory(config, runner, log)
-                    if wrapper is not None:
-                        exec_cmd = wrapper(exec_cmd)
+            # The lock stays held here: a concurrent wrapper must see it taken.
             return _run_child(
-                exec_cmd, runner, log, cleanup, child_proc, pending, extra_env
+                exec_cmd=exec_cmd,
+                runner=runner,
+                log=log,
+                cleanup=cleanup,
+                child_proc=child_proc,
+                pending=pending,
+                env=extra_env,
             )

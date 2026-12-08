@@ -121,6 +121,7 @@ class TestValidateDeps:
             runtime_dir=str(tmp_path),
             enable_scx=True,
             enable_vrr=True,
+            xdg_session_desktop="niri",
         )
         r = FakeRunner(logger)
         r.when_resolved("scxctl", None)
@@ -132,7 +133,9 @@ class TestValidateDeps:
         assert "jq" in caplog.text
 
     def test_missing_niri_fails_when_vrr_enabled(self, tmp_path, logger):
-        cfg = _cfg(runtime_dir=str(tmp_path), enable_vrr=True)
+        cfg = _cfg(
+            runtime_dir=str(tmp_path), enable_vrr=True, xdg_session_desktop="niri"
+        )
         r = FakeRunner(logger)
         r.when_resolved("jq", "/usr/bin/jq")
         r.when_resolved("niri", None)
@@ -164,3 +167,26 @@ class TestValidateDeps:
         r = FakeRunner(logger)
         ok = validate_deps(cfg, r, logger)
         assert ok is True
+
+
+class TestRunsOnGate:
+    """vrr's niri/jq deps are enforced only when the session runs niri."""
+
+    def test_vrr_deps_skipped_on_non_niri_host(self, tmp_path, logger, monkeypatch):
+        monkeypatch.setattr("gamemode.compositor._process_running", lambda name: False)
+        cfg = _cfg(
+            runtime_dir=str(tmp_path),
+            enable_vrr=True,
+            xdg_session_desktop="umbriel",
+        )
+        r = FakeRunner(logger)  # nothing resolves: jq and niri both absent
+        assert validate_deps(cfg, r, logger) is True
+
+    def test_vrr_deps_enforced_on_niri_host(self, tmp_path, logger):
+        cfg = _cfg(
+            runtime_dir=str(tmp_path),
+            enable_vrr=True,
+            xdg_session_desktop="niri",
+        )
+        r = FakeRunner(logger)  # nothing resolves: jq and niri both absent
+        assert validate_deps(cfg, r, logger) is False

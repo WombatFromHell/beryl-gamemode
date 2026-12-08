@@ -21,7 +21,7 @@ from gamemode.features.audio_priority import AudioPriority
 from gamemode.features.power_profile import PowerProfile
 from gamemode.features.screen_inhibit import ScreenInhibit
 from gamemode.features.scx_scheduler import SCXScheduler
-from gamemode.features.vrr import VRR
+from gamemode.features.vrr import VRR, _enabled_outputs
 from gamemode.features.wrappers import (
     WRAPPER_FACTORIES,
     inhibit_wrapper_factory,
@@ -103,6 +103,68 @@ class TestVRR:
         result = vrr.disable()
         assert result.changed is False
         assert result.skipped is False
+
+    def test_session_override_disables_for_child(self, feature_builder, niri_session):
+        """ENABLE_VRR=false over a session that left VRR on: off for the child, prior kept."""
+        resolve_map, run_map, pipe_map = _vrr_maps(vrr_supported=True, vrr_enabled=True)
+        run_map[("niri", "msg", "output", "DP-1", "vrr", "off")] = _cp()  # pyright: ignore[reportArgumentType]
+        vrr, _ = feature_builder(
+            VRR,
+            enable_vrr=False,
+            resolve_map=resolve_map,
+            run_map=run_map,
+            pipe_map=pipe_map,
+        )
+        override_result, prior = vrr.session_override()
+        assert override_result.changed is True
+        assert prior == {"DP-1": "on"}
+
+    def test_session_override_noop_when_already_matching(
+        self, feature_builder, niri_session
+    ):
+        """ENABLE_VRR=true over a session that already has VRR on: nothing to change."""
+        resolve_map, run_map, pipe_map = _vrr_maps(vrr_supported=True, vrr_enabled=True)
+        vrr, _ = feature_builder(
+            VRR,
+            enable_vrr=True,
+            resolve_map=resolve_map,
+            run_map=run_map,
+            pipe_map=pipe_map,
+        )
+        override_result, prior = vrr.session_override()
+        assert override_result.changed is False
+        assert override_result.skipped is False
+        assert prior == {"DP-1": "on"}
+
+    def test_restore_puts_prior_value_back(self, feature_builder, niri_session):
+        """Cleanup writes the pre-session value back, not a blanket off."""
+        resolve_map, run_map, pipe_map = _vrr_maps(
+            vrr_supported=True, vrr_enabled=False
+        )
+        run_map[("niri", "msg", "output", "DP-1", "vrr", "on")] = _cp()  # pyright: ignore[reportArgumentType]
+        vrr, _ = feature_builder(
+            VRR,
+            enable_vrr=False,
+            resolve_map=resolve_map,
+            run_map=run_map,
+            pipe_map=pipe_map,
+        )
+        restored = vrr.restore({"DP-1": "on"})
+        assert restored.changed is True
+
+    def test_restore_empty_prior_is_noop(self, feature_builder, niri_session):
+        """Nothing was known before the session, so cleanup must not touch VRR."""
+        resolve_map, run_map, pipe_map = _vrr_maps(vrr_supported=True, vrr_enabled=True)
+        vrr, _ = feature_builder(
+            VRR,
+            enable_vrr=True,
+            resolve_map=resolve_map,
+            run_map=run_map,
+            pipe_map=pipe_map,
+        )
+        restored = vrr.restore({})
+        assert restored.changed is False
+        assert restored.skipped is False
 
     def test_skip_not_capable(self, feature_builder, niri_session):
         resolve_map, run_map, pipe_map = _vrr_maps(
@@ -637,6 +699,68 @@ class TestScreenInhibit:
         assert "ScreenSaver cookie acquired" in result.detail
         assert inh._screensaver_cookie == 42
 
+    def test_enable_noctalia_caffeine_on_umbriel(
+        self, feature_builder, umbriel_session
+    ):
+        resolve_map, run_map, _ = _inhibit_maps(niri=False)
+        resolve_map["noctalia"] = "/usr/bin/noctalia"
+        run_map[("noctalia", "msg", "caffeine-enable")] = _cp()
+        inh, _ = feature_builder(
+            ScreenInhibit,
+            enable_inhibit=True,
+            resolve_map=resolve_map,
+            run_map=run_map,
+        )
+        result = inh.enable()
+        assert result.changed is True
+        assert "Noctalia caffeine enabled" in result.detail
+
+    def test_enable_falls_back_when_noctalia_unavailable(
+        self, feature_builder, umbriel_session
+    ):
+        resolve_map, run_map, _ = _inhibit_maps(niri=False)
+        resolve_map["noctalia"] = None
+        inh, _ = feature_builder(
+            ScreenInhibit,
+            enable_inhibit=True,
+            resolve_map=resolve_map,
+            run_map=run_map,
+        )
+        result = inh.enable()
+        assert "Noctalia" not in result.detail
+        assert "ScreenSaver cookie acquired" in result.detail
+
+    def test_disable_noctalia_caffeine_on_umbriel(
+        self, feature_builder, umbriel_session
+    ):
+        resolve_map, run_map, _ = _inhibit_maps(niri=False)
+        resolve_map["noctalia"] = "/usr/bin/noctalia"
+        run_map[("noctalia", "msg", "caffeine-disable")] = _cp()
+        inh, fake = feature_builder(
+            ScreenInhibit,
+            enable_inhibit=True,
+            resolve_map=resolve_map,
+            run_map=run_map,
+        )
+        result = inh.disable()
+        assert "Noctalia caffeine disabled" in result.detail
+        assert ["noctalia", "msg", "caffeine-disable"] in [
+            list(c[1]) for c in fake.calls
+        ]
+
+    def test_disable_never_touches_noctalia_on_niri(
+        self, feature_builder, niri_session
+    ):
+        resolve_map, run_map, _ = _inhibit_maps()
+        inh, fake = feature_builder(
+            ScreenInhibit,
+            enable_inhibit=True,
+            resolve_map=resolve_map,
+            run_map=run_map,
+        )
+        inh.disable()
+        assert not any(c[1][0] == "noctalia" for c in fake.calls)
+
     def test_enable_error_when_all_inhibit_mechanisms_fail(
         self, feature_builder, niri_session
     ):
@@ -1017,3 +1141,143 @@ class TestWrapperFactories:
         assert "steam" in WRAPPER_FACTORIES
         assert "inhibit" in WRAPPER_FACTORIES
         assert "systemd_run" in WRAPPER_FACTORIES
+
+
+UMBRIEL_OUTPUTS_TEXT = """HDMI-A-2 "LG Electronics LG TV SSCR2 0x01010101 (HDMI-A-2)"
+  Enabled: yes
+  Power: on
+DP-4 "Dell Inc. AW3426DW 4JSLXH4 (DP-4)"
+  Enabled: no
+"""
+
+
+class TestEnabledOutputsParser:
+    """`umbriel outputs` text parsing (umbriel has no JSON mode)."""
+
+    def test_extracts_enabled_blocks_only(self):
+        text = 'A "x"\n  Enabled: yes\nB "y"\n  Enabled: no\nC "z"\n'
+        assert _enabled_outputs(text) == ["A"]
+
+    def test_multiple_and_trailing_block(self):
+        text = 'DP-4 "d"\n  Enabled: yes\nHDMI-A-1 "u"\n  Enabled: yes\n'
+        assert _enabled_outputs(text) == ["DP-4", "HDMI-A-1"]
+
+    def test_empty_text(self):
+        assert _enabled_outputs("") == []
+
+
+class TestVRRUmbriel:
+    """VRR on umbriel: runtime `config set/unset` overrides (host-verified).
+
+    Facts baked in from the 2026-07 survey: policies are
+    disabled|always|fullscreen|fullscreen_any; values must be quoted TOML;
+    `config get` rc=1 means no section/override (effective default disabled);
+    overrides last until the compositor exits.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _umbriel_backend(self, monkeypatch):
+        monkeypatch.setattr(
+            "gamemode.features.vrr.compositor_is_niri", lambda cfg: False
+        )
+        monkeypatch.setattr(
+            "gamemode.features.vrr.compositor_is_umbriel", lambda cfg: True
+        )
+
+    def _feature(self, feature_builder, run_map=None, **overrides):
+        runs = {("umbriel", "outputs"): _cp(stdout=UMBRIEL_OUTPUTS_TEXT)}
+        runs.update(run_map or {})
+        return feature_builder(
+            VRR,
+            enable_vrr=True,
+            resolve_map={"umbriel": "/usr/bin/umbriel"},
+            run_map=runs,
+            **overrides,
+        )
+
+    def test_enable_sets_always_on_enabled_outputs(self, feature_builder):
+        vrr, r = self._feature(feature_builder)
+        result = vrr.enable()
+        assert result.changed is True
+        assert (
+            "run",
+            ["umbriel", "config", "set", "output.HDMI-A-2.vrr", '"always"'],
+        ) in r.calls
+
+    def test_disable_sets_disabled(self, feature_builder):
+        vrr, r = self._feature(
+            feature_builder,
+            run_map={
+                ("umbriel", "config", "get", "output.HDMI-A-2.vrr"): _cp(
+                    stdout="always"
+                )
+            },
+        )
+        result = vrr.disable()
+        assert result.changed is True
+        assert (
+            "run",
+            ["umbriel", "config", "set", "output.HDMI-A-2.vrr", '"disabled"'],
+        ) in r.calls
+
+    def test_noop_when_policy_already_desired(self, feature_builder):
+        vrr, r = self._feature(
+            feature_builder,
+            run_map={
+                ("umbriel", "config", "get", "output.HDMI-A-2.vrr"): _cp(
+                    stdout="always"
+                )
+            },
+        )
+        result = vrr.enable()
+        assert result.changed is False
+        assert not any("set" in call[1] for call in r.calls)
+
+    def test_session_override_restores_prior_policies(self, feature_builder):
+        text = 'HDMI-A-2 "lg"\n  Enabled: yes\nHDMI-A-1 "ugreen"\n  Enabled: yes\n'
+        vrr, r = self._feature(
+            feature_builder,
+            run_map={
+                ("umbriel", "outputs"): _cp(stdout=text),
+                ("umbriel", "config", "get", "output.HDMI-A-1.vrr"): _cp(
+                    stdout="fullscreen"
+                ),
+                ("umbriel", "config", "get", "output.HDMI-A-2.vrr"): _cp(
+                    stderr="error: unknown config key: output.HDMI-A-2.vrr", rc=1
+                ),
+            },
+        )
+        result, prior = vrr.session_override()
+        assert result.changed is True
+        assert prior == {"HDMI-A-1": "fullscreen", "HDMI-A-2": ""}
+        # Model the overrides taking effect before restoring.
+        r.when_run(("umbriel", "config", "get", "output.HDMI-A-1.vrr"), stdout="always")
+        r.when_run(("umbriel", "config", "get", "output.HDMI-A-2.vrr"), stdout="always")
+        restore = vrr.restore(prior)
+        assert restore.changed is True
+        assert (
+            "run",
+            ["umbriel", "config", "set", "output.HDMI-A-1.vrr", '"fullscreen"'],
+        ) in r.calls
+        # HDMI-A-2 got an override during the session, so restore must unset it.
+        assert (
+            "run",
+            ["umbriel", "config", "unset", "output.HDMI-A-2.vrr"],
+        ) in r.calls
+
+    def test_vrr_outputs_narrows_to_enabled_only(self, feature_builder):
+        vrr, _ = self._feature(feature_builder, vrr_output_default="DP-4")
+        result = vrr.enable()
+        assert result.skipped is True
+        assert "no enabled output" in result.detail
+
+    def test_skip_when_no_supported_compositor(self, feature_builder, monkeypatch):
+        monkeypatch.setattr(
+            "gamemode.features.vrr.compositor_is_niri", lambda cfg: False
+        )
+        monkeypatch.setattr(
+            "gamemode.features.vrr.compositor_is_umbriel", lambda cfg: False
+        )
+        vrr, _ = self._feature(feature_builder)
+        result = vrr.enable()
+        assert result.skipped is True

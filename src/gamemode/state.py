@@ -6,7 +6,6 @@ import fcntl
 import json
 import os
 from contextlib import contextmanager
-from pathlib import Path
 from typing import Any
 
 from gamemode.config import Config
@@ -35,7 +34,7 @@ class StateManager:
             pass
 
     @staticmethod
-    def _close_lock_fd(fd: int, _lock_path: Path) -> None:
+    def _close_lock_fd(fd: int) -> None:
         try:
             os.close(fd)
         except OSError:
@@ -50,7 +49,7 @@ class StateManager:
             yield acquired
         finally:
             self._unlock(fd)
-            self._close_lock_fd(fd, lock_path)
+            self._close_lock_fd(fd)
 
     def _read_state(self) -> dict[str, Any]:
         try:

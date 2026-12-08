@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
+import subprocess
 import threading
 
-from gamemode.compositor import compositor_is_niri
+from gamemode.compositor import compositor_is_niri, compositor_is_umbriel
 from gamemode.config import Config
 from gamemode.feature import FeatureResult, _BaseFeature
 from gamemode.runner import Runner
@@ -28,6 +29,8 @@ def warn_idle_partial_pair(cfg: Config, log: logging.Logger, detail: str) -> Non
 class ScreenInhibit(_BaseFeature):
     _DMS_CMD = "dms"
     _DMS_FEATURE = "DMS inhibit"
+    _NOCTALIA_CMD = "noctalia"
+    _NOCTALIA_FEATURE = "Noctalia caffeine"
     _DBUS_SERVICE = "org.freedesktop.ScreenSaver"
     _DBUS_PATH = "/ScreenSaver"
     _DBUS_IFACE = "org.freedesktop.ScreenSaver"
@@ -35,6 +38,9 @@ class ScreenInhibit(_BaseFeature):
     def __init__(self, config: Config, runner: Runner, log: logging.Logger) -> None:
         super().__init__(config, runner, log)
         self._dms = self._run.make_checked_runner(self._DMS_CMD, self._DMS_FEATURE)
+        self._noctalia = self._run.make_checked_runner(
+            self._NOCTALIA_CMD, self._NOCTALIA_FEATURE
+        )
         self._dbus_send: str | None = runner.resolve("dbus-send")
         self._screensaver_cookie: int | None = None
         self._idle_thread: threading.Thread | None = None
@@ -45,10 +51,10 @@ class ScreenInhibit(_BaseFeature):
         return self._cfg.enable_inhibit
 
     def _dms_inhibit_enabled(self) -> bool:
-        result = self._dms.run_or_none(
+        status = self._dms.run_or_none(
             [self._DMS_CMD, "ipc", "call", "inhibit", "status"]
         )
-        return result is not None and "Idle inhibit is disabled" not in result.stdout
+        return status is not None and "Idle inhibit is disabled" not in status.stdout
 
     def _dms_run(self, cmd: list[str], desc: str) -> bool:
         ok = self._dms.run_ok([self._DMS_CMD, "ipc", "call", "inhibit", *cmd])
@@ -71,14 +77,23 @@ class ScreenInhibit(_BaseFeature):
             return
         self._dms.run_or_none([self._DMS_CMD, "ipc", "call", "inhibit", "disable"])
 
-    def _screensaver_inhibit_enable(
-        self, reason: str = "gamemode.py gaming session"
-    ) -> bool:
-        if self._screensaver_cookie is not None:
-            return True
-        if self._dbus_send is None:
+    def _noctalia_caffeine_enable(self) -> bool:
+        if not self._noctalia.is_available:
             return False
-        result = self._run.capture(
+        return self._noctalia.run_ok([self._NOCTALIA_CMD, "msg", "caffeine-enable"])
+
+    def _noctalia_caffeine_disable(self) -> None:
+        if not self._noctalia.is_available:
+            return
+        self._noctalia.run_or_none([self._NOCTALIA_CMD, "msg", "caffeine-disable"])
+
+    def _screensaver_call(
+        self, method: str, *args: str
+    ) -> subprocess.CompletedProcess[str] | None:
+        """dbus-send one ScreenSaver *method* with *args*; None if dbus-send is absent."""
+        if self._dbus_send is None:
+            return None
+        return self._run.capture(
             [
                 self._dbus_send,
                 "--session",
@@ -86,15 +101,25 @@ class ScreenInhibit(_BaseFeature):
                 "--type=method_call",
                 "--print-reply=literal",
                 self._DBUS_PATH,
-                f"{self._DBUS_IFACE}.Inhibit",
-                "string:gamemode.py",
-                f"string:{reason}",
+                f"{self._DBUS_IFACE}.{method}",
+                *args,
             ]
         )
-        if result.returncode != 0:
-            self._log.warning("ScreenSaver.Inhibit failed: %s", result.stderr.strip())
+
+    def _screensaver_inhibit_enable(
+        self, reason: str = "gamemode.py gaming session"
+    ) -> bool:
+        if self._screensaver_cookie is not None:
+            return True
+        reply = self._screensaver_call(
+            "Inhibit", "string:gamemode.py", f"string:{reason}"
+        )
+        if reply is None:
             return False
-        return self._parse_screensaver_cookie(result.stdout.strip())
+        if reply.returncode != 0:
+            self._log.warning("ScreenSaver.Inhibit failed: %s", reply.stderr.strip())
+            return False
+        return self._parse_screensaver_cookie(reply.stdout.strip())
 
     def _parse_screensaver_cookie(self, cookie_str: str) -> bool:
         cookie_str = cookie_str.removeprefix("uint32 ")
@@ -108,26 +133,19 @@ class ScreenInhibit(_BaseFeature):
     def _screensaver_inhibit_disable(self) -> None:
         if self._screensaver_cookie is None:
             return
-        if self._dbus_send is None:
-            return
-        result = self._run.capture(
-            [
-                self._dbus_send,
-                "--session",
-                f"--dest={self._DBUS_SERVICE}",
-                "--type=method_call",
-                "--print-reply=literal",
-                self._DBUS_PATH,
-                f"{self._DBUS_IFACE}.UnInhibit",
-                f"uint32:{self._screensaver_cookie}",
-            ]
+        reply = self._screensaver_call(
+            "UnInhibit", f"uint32:{self._screensaver_cookie}"
         )
-        self._handle_screensaver_release(result)
+        if reply is None:
+            return
+        self._handle_screensaver_release(reply)
         self._screensaver_cookie = None
 
-    def _handle_screensaver_release(self, result) -> None:
-        if result.returncode != 0:
-            err = result.stderr.strip()
+    def _handle_screensaver_release(
+        self, reply: subprocess.CompletedProcess[str]
+    ) -> None:
+        if reply.returncode != 0:
+            err = reply.stderr.strip()
             if "invalid cookie" in err.lower():
                 self._log.debug("ScreenSaver cookie invalid (already released)")
             else:
@@ -157,10 +175,11 @@ class ScreenInhibit(_BaseFeature):
         return "idle monitor started"
 
     def _stop_idle_monitor(self) -> str | None:
+        partial_pair = self._cfg.enable_idle_monitor and not (
+            self._cfg.idle_cmd and self._cfg.active_cmd
+        )
         if self._idle_thread is None:
-            if self._cfg.enable_idle_monitor and (
-                not self._cfg.idle_cmd or not self._cfg.active_cmd
-            ):
+            if partial_pair:
                 warn_idle_partial_pair(
                     self._cfg, self._log, "idle state may not be restored on cleanup"
                 )
@@ -171,9 +190,7 @@ class ScreenInhibit(_BaseFeature):
         self._log.debug("Idle monitor thread stopped")
         if self._cfg.enable_idle_monitor and self._cfg.active_cmd:
             self._run.spawn(self._cfg.active_cmd, shell=True)
-        if self._cfg.enable_idle_monitor and (
-            not self._cfg.idle_cmd or not self._cfg.active_cmd
-        ):
+        if partial_pair:
             warn_idle_partial_pair(
                 self._cfg, self._log, "idle state may not be restored on cleanup"
             )
@@ -182,6 +199,7 @@ class ScreenInhibit(_BaseFeature):
     def _do_enable(self) -> FeatureResult:
         results: list[str] = []
         self._try_dms_inhibit(results)
+        self._try_noctalia_caffeine(results)
         self._try_screensaver_inhibit(results)
         idle_msg = self._start_idle_monitor()
         if idle_msg:
@@ -198,6 +216,9 @@ class ScreenInhibit(_BaseFeature):
         if compositor_is_niri(self._cfg):
             self._dms_inhibit_disable()
             results.append("DMS inhibit disabled")
+        if compositor_is_umbriel(self._cfg):
+            self._noctalia_caffeine_disable()
+            results.append("Noctalia caffeine disabled")
         self._screensaver_inhibit_disable()
         results.append("ScreenSaver cookie released")
         return FeatureResult(changed=True, detail="; ".join(results))
@@ -209,6 +230,14 @@ class ScreenInhibit(_BaseFeature):
             results.append("DMS inhibit enabled")
         else:
             self._log.warning("DMS inhibit failed, falling back to DBus")
+
+    def _try_noctalia_caffeine(self, results: list[str]) -> None:
+        if not compositor_is_umbriel(self._cfg):
+            return
+        if self._noctalia_caffeine_enable():
+            results.append("Noctalia caffeine enabled")
+        else:
+            self._log.warning("Noctalia caffeine failed, falling back to DBus")
 
     def _try_screensaver_inhibit(self, results: list[str]) -> None:
         if self._screensaver_inhibit_enable():
